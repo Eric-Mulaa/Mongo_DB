@@ -1,0 +1,334 @@
+
+// Select the database to use.
+use('omnimart_analytics');
+
+// Phase 1: Data Ingestion & Exploration
+
+// Initial Data Validation
+
+// Count the total number of records
+db.sales.find().count();
+
+db.sales.find().sort({ "Units Sold": -1 }).limit(5);
+
+db.gdp.find().count();
+
+db.gdp.find().sort({ gdp_percapita: -1 }).limit(5);
+
+db.products.find().count();
+
+db.products.find().sort({ retail_price: -1 }).limit(5);
+
+// Phase 2: Data Cleaning & Transformation
+
+// 2.1 Correct Country Names in sales
+db.sales.updateMany({ Country: "Azerbajan" },
+    { $set: { Country: "Azerbaijan" } }
+);
+
+db.sales.updateMany({ Country: "Panam" },
+    { $set: { Country: "Panama" } }
+);
+
+// confirming the countries added
+db.sales.findOne({ Country: "Azerbaijan" });
+db.sales.findOne({ Country: "Panama" });
+
+// 2.2 Standardize Region Names in sales
+db.sales.updateMany({ Region: "Sub-Saharan Africa" },
+    { $set: { Region: "Africa" } }
+);
+
+db.sales.updateMany({ Region: "Australia and Oceania" },
+    { $set: { Region: "Australia" } }
+);
+
+db.sales.updateMany({ Region: "Central America and the Caribbean" },
+    { $set: { Region: "Americas" } }
+);
+
+
+// Phase 3: Data Integration
+// 3.1. Create Unified Collection
+
+db.sales.aggregate([
+    {
+        $lookup: {
+            from: "products",
+            localField: "Item Type",
+            foreignField: "item_type",
+            as: "productDetails"
+        }
+    },
+    { $unwind: "$productDetails" },
+    {
+        $lookup: {
+            from: "gdp",
+            localField: "Country",
+            foreignField: "country",
+            as: "gdpDetails"
+        }
+    },
+    { $unwind: "$gdpDetails" },
+    {
+        $project: {
+            sales_region: "$Region",
+            country: "$Country",
+            item_type: "$Item Type",
+            sales_channel: "$Sales Channel",
+            order_priority: "$Order Priority",
+            order_date: "$Order Date",
+            order_id: "$Order ID",
+            ship_date: "$Ship Date",
+            units_sold: "$Units Sold",
+            retail_price: "$productDetails.retail_price",
+            manufacturer_cost: "$productDetails.manufacturer_cost",
+            gdp_region: "$gdpDetails.region",
+            gdp_percapita: "$gdpDetails.gdp_percapita"
+        }
+    },
+    { $out: "sale_final" }
+]);
+
+// confirming we got results
+db.sale_final.find().limit(1);
+
+// 3.2. Add Derived Fields
+
+db.sale_final.aggregate([
+    {
+        $addFields: {
+            total_revenue: { $multiply: ["$units_sold", "$retail_price"] },
+            total_cost: { $multiply: ["$units_sold", "$manufacturer_cost"] },
+            total_profit: {
+                $subtract: [
+                    { $multiply: ["$units_sold", "$retail_price"] },
+                    { $multiply: ["$units_sold", "$manufacturer_cost"] }
+                ]
+            },
+            percent_profit: {
+                $multiply: [
+                    {
+                        $divide: [
+                            {
+                                $subtract: [
+                                    { $multiply: ["$units_sold", "$retail_price"] },
+                                    { $multiply: ["$units_sold", "$manufacturer_cost"] }
+                                ]
+                            },
+                            { $multiply: ["$units_sold", "$retail_price"] }
+                        ]
+                    },
+                    100
+                ]
+            },
+            order_month: { $month: "$order_date" },
+            order_year: { $year: "$order_date" }
+        }
+    },
+    { $out: "sale_final" }
+]);
+
+
+// Phase 4: Business Analysis
+// Profitability Analysis
+
+// 4.1.1 Which product item type is the most profitable overall?
+
+db.sale_final.aggregate([
+    {
+        $group: {
+            _id: "$item_type",
+            total_profit: { $sum: "$total_profit" }
+        }
+    },
+    { $sort: { total_profit: -1 } },
+    { $limit: 1 }
+]);
+
+
+
+//  4.1.2 Which product item type is the most profitable per country?
+
+db.sale_final.aggregate([
+    {
+        $group: {
+            _id: { country: "$country", item_type: "$item_type" },
+            total_profit: { $sum: "$total_profit" }
+        }
+    },
+    { $sort: { "_id.country": 1, total_profit: -1 } },
+    {
+        $group: {
+            _id: "$_id.country",
+            top_product: { $first: "$_id.item_type" },
+            total_profit: { $first: "$total_profit" }
+        }
+    },
+    { $sort: { "_id": 1 } }
+]);
+
+
+// Geographic Performance
+
+// 4.2.1 Identify the top 5 and bottom 5 countries based on total profit.
+// Top 5 countries
+db.sale_final.aggregate([
+    {
+        $group: {
+            _id: "$country",
+            total_profit: { $sum: "$total_profit" }
+        }
+    },
+    { $sort: { total_profit: -1 } },
+    { $limit: 5 }
+]);
+
+// Bottom 5 countries
+
+db.sale_final.aggregate([
+    {
+        $group: {
+            _id: "$country",
+            total_profit: { $sum: "$total_profit" }
+        }
+    },
+    { $sort: { total_profit: 1 } },
+    { $limit: 5 }
+]);
+
+
+
+
+// 4.2.2 Identify the top 5 and bottom 5 countries based on total revenue.
+
+// top 5 countries
+db.sale_final.aggregate([
+    {
+        $group: {
+            _id: "$country",
+            total_revenue: { $sum: "$total_revenue" }
+        }
+    },
+    { $sort: { total_revenue: -1 } },
+    { $limit: 5 }
+]);
+
+// bottom 5 countries
+db.sale_final.aggregate([
+    {
+        $group: {
+            _id: "$country",
+            total_revenue: { $sum: "$total_revenue" }
+        }
+    },
+    { $sort: { total_revenue: 1 } },
+    { $limit: 5 }
+]);
+
+
+
+
+// Product–Market Affinity
+
+// 4.3.1 Identify one product that sells exceptionally well in a specific country.
+db.sale_final.aggregate([
+    {
+        $group: {
+            _id: { country: "$country", item_type: "$item_type" },
+            units_sold: { $sum: "$units_sold" }
+        }
+    },
+    { $sort: { "_id.country": 1, units_sold: -1 } },
+    {
+        $group: {
+            _id: "$_id.country",
+            top_product: { $first: "$_id.item_type" },
+            units_sold: { $first: "$units_sold" }
+        }
+    },
+    { $sort: { "_id": 1 } }
+]);
+
+
+// 4.3.2 Identify one product that underperforms in a specific country.
+db.sale_final.aggregate([
+    {
+        $group: {
+            _id: { country: "$country", item_type: "$item_type" },
+            units_sold: { $sum: "$units_sold" }
+        }
+    },
+    { $sort: { "_id.country": 1, units_sold: 1 } },
+    {
+        $group: {
+            _id: "$_id.country",
+            top_product: { $first: "$_id.item_type" },
+            units_sold: { $first: "$units_sold" }
+        }
+    },
+    { $sort: { "_id": 1 } }
+]);
+
+
+// GDP and Sales Correlation
+
+// 4.4.1 List the top 5 and bottom 5 countries by GDP per capita.
+// top 5 countries with gdp per capita
+db.sale_final.aggregate([
+    {
+        $group: {
+            _id: "$country",
+            avg_gdp: { $avg: "$gdp_percapita" }
+        }
+    },
+    { $sort: { avg_gdp: -1 } },
+    { $limit: 5 }
+])
+
+//  bottom 5 countries with gdp per capita
+
+db.sale_final.aggregate([
+    {
+        $group: {
+            _id: "$country",
+            avg_gdp: { $avg: "$gdp_percapita" }
+        }
+    },
+    { $sort: { avg_gdp: 1 } },
+    { $limit: 5 }
+])
+
+
+// 4.4.2 For both groups, calculate the total revenue and total profit.
+
+db.sales_final.aggregate([
+    {
+        $group: {
+            _id: "$country",
+            gdp_percapita: { $first: "$gdp_percapita" },
+            total_revenue: { $sum: "$total_revenue" },
+            total_profit: { $sum: "$total_profit" }
+        }
+    },
+    { $sort: { gdp_percapita: -1 } },
+    { $limit: 5 }
+]);
+
+
+
+// lowest countries
+
+db.sales_final.aggregate([
+    {
+        $group: {
+            _id: "$country",
+            gdp_percapita: { $first: "$gdp_percapita" },
+            total_revenue: { $sum: "$total_revenue" },
+            total_profit: { $sum: "$total_profit" }
+        }
+    },
+    { $sort: { gdp_percapita: 1 } },
+    { $limit: 5 }
+]);
+
